@@ -3774,6 +3774,35 @@ const make = Effect.gen(function* () {
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
         skipAdvertisedModelCheck: isRetryOfAcceptedDelegation,
       });
+      if (
+        input.isolation === "worktree" &&
+        input.target?.environmentId === undefined &&
+        !isRetryOfAcceptedDelegation
+      ) {
+        const route = yield* remoteDelegation.place(
+          scope,
+          "delegate",
+          input.clientRequestId,
+          parent.thread,
+          target.modelSelection,
+        );
+        if (route?.base_commit) {
+          const { taskId } = yield* remoteDelegation.delegate(scope, {
+            ...input,
+            baseCommit: route.base_commit,
+            target: {
+              ...input.target,
+              environmentId: route.environment_id,
+              projectId: route.project_id,
+              providerInstanceId: target.modelSelection.instanceId,
+              model: target.modelSelection.model,
+            },
+          });
+          return yield* input.mode === "wait"
+            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
+            : readTask(scope, taskId, "delegate_task");
+        }
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -4256,6 +4285,83 @@ const make = Effect.gen(function* () {
                       text: request.prompt,
                       attachments: [],
                     };
+              if (request.isolation === "worktree") {
+                const workspaceStrategy = {
+                  type: "worktree" as const,
+                  startFromOrigin: true,
+                  baseRef: yield* resolveScheduledTaskBaseRef(
+                    (yield* requireProject(parent.thread.projectId)).workspaceRoot,
+                  ),
+                };
+                if (
+                  !isRetryOfAcceptedCreation &&
+                  request.target?.environmentId === undefined &&
+                  workspaceStrategy.baseRef.startsWith("origin/")
+                ) {
+                  const launched = yield* remoteDelegation.autoLaunch(scope, parent.thread, {
+                    title,
+                    modelSelection,
+                    runtimeMode,
+                    interactionMode,
+                    workspaceStrategy,
+                    message: request.prompt,
+                    clientRequestId:
+                      input.clientRequestId === undefined
+                        ? undefined
+                        : yield* launchCommandId(scope.requestNamespace, commandId).pipe(
+                            Effect.provideService(Digest.Digest, digest),
+                          ),
+                  });
+                  if (launched)
+                    return {
+                      environmentId: launched.environmentId,
+                      threadId: launched.threadId,
+                      link: launched.link,
+                      runId: launched.runId,
+                      status: launched.status ?? "idle",
+                      title,
+                      createdBy: "agent" as const,
+                      creationSource: "mcp" as const,
+                      providerInstanceId: launched.modelSelection.instanceId,
+                      model: launched.modelSelection.model,
+                    } satisfies OrchestratorMcpCreatedThread;
+                }
+                const { projection } = yield* threadLaunch
+                  .launch({
+                    commandId,
+                    threadId,
+                    projectId: parent.thread.projectId,
+                    title,
+                    modelSelection,
+                    runtimeMode,
+                    interactionMode,
+                    workspaceStrategy,
+                    ...(initialMessage ? { initialMessage } : {}),
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    launchedFrom: { threadId: scope.thread.threadId },
+                    ...(parent.thread.linkOrigin ? { linkOrigin: parent.thread.linkOrigin } : {}),
+                    ...(parent.thread.toolOverrides
+                      ? { toolOverrides: parent.thread.toolOverrides }
+                      : {}),
+                  })
+                  .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+                const run = projection.runs.at(-1);
+                return {
+                  threadId,
+                  link: formatThreadLink(
+                    { environmentId: scope.environmentId, threadId },
+                    projection.thread.title,
+                  ),
+                  runId: run?.id ?? null,
+                  status: run?.status ?? "idle",
+                  title: projection.thread.title,
+                  createdBy: projection.thread.createdBy,
+                  creationSource: projection.thread.creationSource,
+                  providerInstanceId: projection.thread.modelSelection.instanceId,
+                  model: projection.thread.modelSelection.model,
+                } satisfies OrchestratorMcpCreatedThread;
+              }
               const created = yield* SpawnGroup.besideLinkedLaunches(
                 threadManagement,
                 scope.thread.threadId,

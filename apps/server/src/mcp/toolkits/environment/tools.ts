@@ -52,6 +52,8 @@ const shared = {
   ],
 };
 const Machine = Schema.Struct({
+  sampledAt: Schema.optional(Schema.Number),
+  alwaysOn: Schema.optional(Schema.Boolean),
   pressure: Schema.Struct({
     memory: HostPressureLevel,
     cpu: HostPressureLevel,

@@ -896,9 +896,11 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  workspaceRoot = "/projects/app",
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
+    const client = Context.get(linking, PeerMcpClient.PeerMcpClient);
     const layerDatabase = Layer.succeedContext(database);
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
@@ -921,12 +923,21 @@ const makeLaptop = (
     );
     const layerThreads = ThreadManagement.layer.pipe(
       Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-      Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
+      Layer.provideMerge(
+        Layer.merge(
+          layerOrchestrator,
+          ServerSettings.layerTest({
+            providerInstances: {
+              [boxClaude.instanceId]: { driver: boxClaude.driver, enabled: true },
+            },
+          }),
+        ),
+      ),
     );
     const laptopProject: Project = {
       id: ProjectId.make("project:laptop"),
       title: "app",
-      workspaceRoot: "/home/me/app",
+      workspaceRoot,
       // A cold enrichment cache: the project itself reports no identity yet.
       repositoryIdentity: null,
       defaultModelSelection: null,
@@ -943,7 +954,18 @@ const makeLaptop = (
         remoteUrl: "git@github.com:acme/app.git",
       },
     };
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+    const layerHere = Layer.merge(
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerProjectRegistration,
+    ).pipe(
+      Layer.provide(DocumentText.layer),
+      Layer.provide(ProviderRegistryMock.layer([boxClaude])),
+      Layer.provide(
+        ProviderAdapterRegistry.layerFromAdapters([
+          adapter,
+          { ...adapter, instanceId: boxClaude.instanceId, driver: boxClaude.driver },
+        ]),
+      ),
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
@@ -960,8 +982,26 @@ const makeLaptop = (
               }),
             ),
           ),
-          Layer.provideMerge(PeerForwarding.layer),
-          Layer.provide(
+          Layer.provideMerge(
+            PeerForwarding.layer.pipe(
+              Layer.provide(
+                Layer.succeed(PeerMcpClient.PeerMcpClient, {
+                  call: (input) =>
+                    input.tool === "t3_environment_read"
+                      ? Effect.succeed({
+                          machine: {
+                            cpuCount: 8,
+                            cpuUsedPercent: 10,
+                            memoryAvailableGb: 12,
+                            memoryTotalGb: 16,
+                          },
+                        })
+                      : client.call(input),
+                }),
+              ),
+            ),
+          ),
+          Layer.provideMerge(
             Layer.effect(
               ProjectService.ProjectService,
               Effect.map(ProjectService.ProjectService, (real) =>
@@ -979,7 +1019,7 @@ const makeLaptop = (
                 RepositoryIdentityResolver.RepositoryIdentityResolver.of({
                   ...real,
                   resolve: (cwd) =>
-                    Effect.succeed(cwd === "/home/me/app" ? laptopRepoIdentity : null),
+                    Effect.succeed(cwd === workspaceRoot ? laptopRepoIdentity : null),
                 }),
               ),
             ),
@@ -1002,6 +1042,7 @@ const makeLaptop = (
     const here = yield* Layer.build(layerHere);
     const server = Context.get(here, McpServer.McpServer);
     return {
+      settings: Context.get(linking, ServerSettings.ServerSettingsService),
       links: Context.get(linking, PeerLinks.PeerLinks),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
@@ -1243,12 +1284,58 @@ const setupDelegation = (options?: {
       ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
     >([]);
     const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-    const a = yield* makeLaptop(database, offers);
+    const a = yield* makeLaptop(
+      database,
+      offers,
+      undefined,
+      undefined,
+      options?.box?.workspaceRoot,
+    );
     if (options?.startRemote) yield* a.remote.start();
     yield* linkTo(a.links, b, options?.access ?? "full-access");
     yield* seedParent(a, options?.parentModelSelection);
     return { thread, b, offers, database, a };
   });
+
+it.effect(
+  "Auto matches a peer project and model and pins concurrent retries across weight changes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a } = yield* setupDelegation();
+        const scope = yield* McpInvocationContext.requireThreadScope(
+          parentScope,
+          "t3_thread_launch",
+        );
+        const parent = (yield* a.threads.getThreadShell(parentThreadId))!;
+        const selection = { instanceId: boxClaude.instanceId, model: "claude-sonnet-4-6" };
+        const place = (key: string) => a.remote.place(scope, "launch", key, parent, selection);
+        expect(yield* place("disabled")).toBeUndefined();
+        yield* a.settings.updateSettings({
+          agentLoadBalancingWeights: { [box.environmentId]: 100 },
+        });
+        expect(yield* place("disabled")).toBeUndefined();
+        expect(
+          yield* a.remote.place(scope, "launch", "wrong-model", parent, modelSelection),
+        ).toBeUndefined();
+        expect(
+          yield* a.remote.place(scope, "delegate", "unpublished", parent, selection),
+        ).toBeUndefined();
+        const route = {
+          environment_id: box.environmentId,
+          project_id: boxProject,
+          base_commit: null,
+        };
+        expect(yield* Effect.all([place("retry"), place("retry")], { concurrency: 2 })).toEqual([
+          route,
+          route,
+        ]);
+        yield* a.settings.updateSettings({ agentLoadBalancingWeights: { [box.environmentId]: 0 } });
+        expect(yield* place("retry")).toEqual(route);
+        expect(yield* place("new")).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
 
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>
   Effect.scoped(
@@ -2793,6 +2880,9 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         "-m",
         "init",
       ]);
+      yield* runGit(["remote", "add", "origin", repo]);
+      yield* runGit(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+      yield* runGit(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
       // The peer defaults new threads to worktrees, which a task without worktree isolation must not inherit.
       const { thread, a } = yield* setupDelegation({
         box: { defaultThreadEnvMode: "worktree", workspaceRoot: repo },
@@ -2831,6 +2921,50 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         type: "worktree",
         startFromOrigin: true,
       });
+
+      yield* a.settings.updateSettings({ agentLoadBalancingWeights: { [box.environmentId]: 100 } });
+      const scope = yield* McpInvocationContext.requireThreadScope(parentScope, "t3_thread_launch");
+      const parent = { ...(yield* a.threads.getThreadShell(parentThreadId))!, worktreePath: repo };
+      const selection = { instanceId: boxClaude.instanceId, model: "claude-sonnet-4-6" };
+      const route = yield* a.remote.place(scope, "delegate", "published", parent, selection);
+      expect(route?.base_commit).toMatch(/^[0-9a-f]{40}$/);
+      const targetAuto = { providerInstanceId: selection.instanceId, model: selection.model };
+      for (const [tool, args] of [
+        [
+          "t3_thread_launch",
+          {
+            title: "Independent",
+            modelSelection: selection,
+            workspaceStrategy: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+            message: "Launch",
+          },
+        ],
+        [
+          "create_threads",
+          { threads: [{ isolation: "worktree", target: targetAuto, prompt: "Batch" }] },
+        ],
+        ["delegate_task", { isolation: "worktree", target: targetAuto, task: "Delegate" }],
+      ] as const) {
+        yield* Ref.set(thread.message, null);
+        const result = yield* a.call(tool, { ...args, clientRequestId: tool });
+        expect(result.isError, tool + JSON.stringify(result.content)).toBe(false);
+        expect(yield* Ref.get(thread.message), tool).not.toBeNull();
+      }
+      expect((yield* Ref.get(thread.launchedWith))?.workspaceStrategy).toMatchObject({
+        baseRef: route?.base_commit,
+        startFromOrigin: false,
+      });
+      yield* runGit([
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "local",
+      ]);
+      expect(yield* a.remote.place(scope, "delegate", "local", parent, selection)).toBeUndefined();
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );

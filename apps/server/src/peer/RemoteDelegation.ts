@@ -10,7 +10,9 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
+  OrchestrationV2ThreadShell,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
@@ -27,6 +29,7 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -36,25 +39,32 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as Tool from "effect/ai/Tool";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
+import { chooseLoadBalancedEnvironment } from "@t3tools/shared/load-balancing";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
 
 import * as ToolFailures from "../mcp/ToolFailures.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { EnvironmentToolkit } from "../mcp/toolkits/environment/tools.ts";
 import { type ProjectListRow, ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   providerOptionDescriptors,
   resolveInteractionMode,
   resolveRuntimeMode,
+  runtimeModeRank,
   taskPrompt,
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -88,6 +98,16 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
   },
 );
 
+type Parent = Pick<
+  OrchestrationV2ThreadShell,
+  "projectId" | "modelSelection" | "linkOrigin" | "worktreePath" | "runtimeMode"
+>;
+type Placement = {
+  environment_id: EnvironmentId;
+  project_id: ProjectId;
+  base_commit: string | null;
+};
+type Launch = typeof ProjectToolkit.tools.t3_thread_launch;
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 
 /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
@@ -107,9 +127,25 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 export class RemoteDelegation extends Context.Service<
   RemoteDelegation,
   {
+    readonly autoLaunch: (
+      scope: ThreadScope,
+      parent: Parent,
+      input: Tool.Parameters<Launch>,
+    ) => Effect.Effect<
+      (Tool.Success<Launch> & { environmentId: EnvironmentId }) | undefined,
+      OrchestratorMcpFailure
+    >;
+    readonly place: (
+      scope: ThreadScope,
+      operation: "launch" | "delegate",
+      key: string | undefined,
+      parent: Parent,
+      selection: ModelSelection,
+    ) => Effect.Effect<Placement | undefined, OrchestratorMcpFailure>;
     readonly delegate: (
       scope: ThreadScope,
       input: OrchestratorMcpDelegateTaskInput & {
+        readonly baseCommit?: string;
         readonly target: NonNullable<OrchestratorMcpDelegateTaskInput["target"]> & {
           readonly environmentId: EnvironmentId;
         };
@@ -181,9 +217,8 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const random = yield* SecureRandom.SecureRandom;
-  const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
-    Effect.flatMap((environment) => environment.getEnvironmentId),
-  );
+  const environment = yield* ServerEnvironment.ServerEnvironment;
+  const hereId = yield* environment.getEnvironmentId;
   // Followers live as long as this service, so shutting down stops them.
   const followers = yield* Scope.Scope;
   const resultLocks = yield* KeyedLock.make<string>();
@@ -249,17 +284,32 @@ const make = Effect.gen(function* () {
   const resolveRemoteInstance = Effect.fn("RemoteDelegation.resolveRemoteInstance")(function* (
     scope: ThreadScope,
     environmentId: EnvironmentId,
-    requested: {
-      readonly driverKind: ProviderDriverKind;
-      readonly providerInstanceId: ProviderInstanceId | undefined;
-      readonly inheritedInstanceId: ProviderInstanceId;
-    },
+    requested:
+      | {
+          readonly driverKind: ProviderDriverKind;
+          readonly providerInstanceId: ProviderInstanceId | undefined;
+          readonly inheritedInstanceId: ProviderInstanceId;
+        }
+      | { readonly providerInstanceId: ProviderInstanceId; readonly model: string },
   ) {
-    const { providers } = yield* forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {});
+    const { providers } = yield* forwarding.call(
+      scope,
+      RemoteCapabilitiesTool,
+      environmentId,
+      "model" in requested ? { search: requested.model } : {},
+    );
+    const named = providers.find(
+      (provider) => provider.providerInstanceId === requested.providerInstanceId,
+    );
+    if ("model" in requested) {
+      if (named?.canRunChildTask && named.models.some((m) => m.id === requested.model))
+        return named.providerInstanceId;
+      return yield* new OrchestratorMcpFailure({
+        code: "provider_unavailable",
+        message: "The linked provider cannot run the requested model.",
+      });
+    }
     if (requested.providerInstanceId !== undefined) {
-      const named = providers.find(
-        (provider) => provider.providerInstanceId === requested.providerInstanceId,
-      );
       if (named !== undefined && named.driverKind !== requested.driverKind) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -282,6 +332,162 @@ const make = Effect.gen(function* () {
       });
     }
     return chosen.providerInstanceId;
+  });
+
+  const sql = yield* SqlClient.SqlClient;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const host = yield* Effect.serviceOption(HostResources.HostResources);
+  const git = yield* GitVcsDriver.GitVcsDriver;
+
+  const place = Effect.fn("RemoteDelegation.place")(function* (
+    scope: ThreadScope,
+    operation: "launch" | "delegate",
+    key: string | undefined,
+    parent: Parent,
+    selection: ModelSelection,
+  ) {
+    const request =
+      key === undefined
+        ? undefined
+        : `${operation}:${encodeURIComponent(scope.requestNamespace)}:${encodeURIComponent(key)}`;
+    const read = (request: string) =>
+      sql<Placement>`SELECT environment_id, project_id, base_commit FROM agent_placements WHERE request_key = ${request}`.pipe(
+        Effect.map((rows) => rows[0]),
+      );
+    const choose = Effect.gen(function* () {
+      const weights = (yield* settings.getSettings).agentLoadBalancingWeights;
+      if (
+        scope.linkedEnvironments === false ||
+        parent.linkOrigin ||
+        !Object.values(weights).some((w) => w > 0)
+      )
+        return;
+      let base: string | null = null;
+      if (operation === "delegate") {
+        // Never substitute a peer's default branch for the parent's checkout.
+        const project = yield* projects.getById(parent.projectId);
+        if (Option.isNone(project)) return;
+        const cwd = parent.worktreePath ?? project.value.workspaceRoot;
+        base = (yield* git.resolveCommit({ cwd, revision: "HEAD" })).commitSha;
+        if (
+          (yield* git.resolveCommit({ cwd, revision: "refs/remotes/origin/HEAD" })).commitSha !==
+          base
+        )
+          return;
+      }
+      const listed = yield* links.names;
+      const candidates = yield* Effect.forEach(
+        listed.filter((link) => (weights[link.environmentId] ?? 0) > 0),
+        ({ environmentId }) =>
+          Effect.gen(function* () {
+            const link = yield* links.get(environmentId);
+            if (
+              Option.isNone(link) ||
+              link.value.access === "read-only" ||
+              runtimeModeRank(link.value.access) < runtimeModeRank(parent.runtimeMode)
+            )
+              return;
+            const { machine } = yield* forwarding.call(
+              scope,
+              EnvironmentToolkit.tools.t3_environment_read,
+              environmentId,
+              {},
+            );
+            if (!machine || machine.cpuUsedPercent === null) return;
+            const projectId = yield* resolveRemoteProject(
+              scope,
+              environmentId,
+              parent.projectId,
+              undefined,
+            );
+            yield* resolveRemoteInstance(scope, environmentId, {
+              providerInstanceId: selection.instanceId,
+              model: selection.model,
+            });
+            return {
+              environmentId,
+              projectId,
+              alwaysOn: machine.alwaysOn,
+              weight: weights[environmentId]!,
+              resources: {
+                sampledAt: machine.sampledAt ?? (yield* Clock.currentTimeMillis),
+                cpuCount: machine.cpuCount,
+                cpuUtilization: machine.cpuUsedPercent / 100,
+                availableMemoryBytes: machine.memoryAvailableGb * 1e9,
+                totalMemoryBytes: machine.memoryTotalGb * 1e9,
+              },
+            };
+          }).pipe(
+            Effect.timeout("3 seconds"),
+            Effect.orElseSucceed(() => undefined),
+          ),
+        { concurrency: 4 },
+      );
+      const peers = candidates.filter((c) => c !== undefined);
+      if (!peers.length) return;
+      const selected = chooseLoadBalancedEnvironment(
+        [
+          {
+            environmentId: hereId,
+            resources: Option.isSome(host) ? yield* host.value.read : null,
+            alwaysOn: (yield* environment.getDescriptor).alwaysOn,
+            weight: weights[hereId] ?? 50,
+          },
+          ...peers,
+        ],
+        yield* Clock.currentTimeMillis,
+      );
+      const peer = peers.find((p) => p.environmentId === selected);
+      if (peer)
+        return {
+          environment_id: peer.environmentId,
+          project_id: peer.projectId,
+          base_commit: base,
+        };
+    }).pipe(Effect.orElseSucceed(() => undefined));
+
+    // Claim before sending. Two concurrent retries must use the same machine even
+    // when a reply is lost, the server restarts or the readings change.
+    const route = yield* Effect.gen(function* () {
+      if (request === undefined) return yield* choose;
+      const prior = yield* read(request);
+      if (prior) return prior;
+      const chosen = yield* choose;
+      yield* sql`INSERT OR IGNORE INTO agent_placements VALUES (${request}, ${chosen?.environment_id ?? hereId}, ${chosen?.project_id ?? parent.projectId}, ${chosen?.base_commit ?? null})`;
+      return yield* read(request);
+    }).pipe(
+      Effect.tapError((cause) => Effect.logDebug("Could not persist agent placement", { cause })),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Cannot recover the launch destination.",
+          }),
+      ),
+    );
+    if (route?.environment_id === hereId) return;
+    if (route && scope.linkedEnvironments === false)
+      return yield* PeerForwarding.linkedEnvironmentsOff;
+    return route;
+  });
+
+  const autoLaunch: RemoteDelegation["Service"]["autoLaunch"] = Effect.fn(
+    "RemoteDelegation.autoLaunch",
+  )(function* (scope, parent, input) {
+    const modelSelection = input.modelSelection ?? parent.modelSelection;
+    const route = yield* place(scope, "launch", input.clientRequestId, parent, modelSelection);
+    if (!route) return;
+    const launched = yield* forwarding.call(
+      scope,
+      ProjectToolkit.tools.t3_thread_launch,
+      route.environment_id,
+      {
+        ...input,
+        projectId: route.project_id,
+        modelSelection,
+      },
+    );
+    return { ...launched, environmentId: route.environment_id };
   });
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
@@ -388,11 +594,16 @@ const make = Effect.gen(function* () {
           modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
-          // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
+          // Auto pins the verified parent commit. Explicit remote worktrees use the peer default.
           // Shared is explicit so the peer's own new-thread default (possibly worktree) does not apply.
           workspaceStrategy:
             input.isolation === "worktree"
-              ? { type: "worktree" as const, startFromOrigin: true }
+              ? {
+                  type: "worktree" as const,
+                  ...(input.baseCommit
+                    ? { baseRef: input.baseCommit, startFromOrigin: false }
+                    : { startFromOrigin: true }),
+                }
               : { type: "root" as const },
           message: task,
           clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
@@ -406,6 +617,7 @@ const make = Effect.gen(function* () {
         .pipe(
           Effect.catchIf(
             (error) =>
+              input.baseCommit === undefined &&
               input.isolation === "worktree" &&
               error.code === "invalid_request" &&
               error.message.includes("baseRef"),
@@ -1410,7 +1622,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({ place, autoLaunch, delegate, followUp, cancel, runStatus, start });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

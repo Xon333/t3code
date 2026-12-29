@@ -479,8 +479,8 @@ const THREAD_ONLY = new Set<unknown>([
 /**
  * Every tool that takes a linked environment runs there the same way: its
  * declaration checks the caller here, and the same call goes to the other
- * environment, which checks the rest. The handler here never sees
- * `environmentId`, so it cannot leak into what it writes.
+ * environment, which checks the rest. Strip the routing field except for an
+ * explicitly local launch, which must stay distinct from an untargeted one.
  */
 const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record<string, Tool.Any>>(
   toolkit: Toolkit.Toolkit<Tools>,
@@ -516,7 +516,12 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
-        if (target === undefined) return yield* here(params);
+        if (target === undefined)
+          return yield* here(
+            name === "t3_thread_launch" && environmentId !== undefined
+              ? { ...params, environmentId }
+              : params,
+          );
         const failure = yield* ToolFailures.ToolCallFailure;
         if (failure !== undefined) failure.linked = true;
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;

@@ -283,6 +283,7 @@ const machine = Effect.gen(function* () {
       io: pressure.io,
       disk: pressure.disk,
     },
+    sampledAt: snapshot.sampledAt,
     cpuCount: snapshot.cpuCount,
     cpuUsedPercent:
       snapshot.cpuUtilization === null ? null : Math.round(snapshot.cpuUtilization * 100),
@@ -317,7 +318,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         serverVersion: descriptor.serverVersion,
         platform: descriptor.platform,
         preferences: preferences(current),
-        machine: yield* machine,
+        machine: { ...(yield* machine), alwaysOn: descriptor.alwaysOn },
       };
     }),
   ),
